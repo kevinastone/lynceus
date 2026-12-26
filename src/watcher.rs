@@ -1,7 +1,7 @@
 use anyhow::Context;
 use camino::Utf8PathBuf;
-use fast_glob::glob_match;
 use futures::prelude::*;
+use globset::GlobBuilder;
 use notify::{Config, PollWatcher, RecursiveMode};
 use notify_debouncer_full::{FileIdMap, new_debouncer_opt};
 use tokio_stream::wrappers::UnboundedReceiverStream;
@@ -78,21 +78,30 @@ pub struct DirectoryWatcher {
 }
 
 impl DirectoryWatcher {
-    /// Initializes the debounced poll watcher and applies glob filtering to the output stream.
+    /// Initializes the debounced poll watcher and applies case-insensitive glob filtering to the output stream.
     pub fn new(
         watch_path: Utf8PathBuf,
         interval: std::time::Duration,
         debounce: std::time::Duration,
         pattern: Option<String>,
     ) -> anyhow::Result<(Self, impl Stream<Item = Utf8PathBuf>)> {
+        let matcher = pattern
+            .as_deref()
+            .map(|pat| {
+                GlobBuilder::new(pat)
+                    .case_insensitive(true)
+                    .literal_separator(true)
+                    .build()
+                    .with_context(|| format!("Invalid glob pattern: {:?}", pat))
+                    .map(|glob| glob.compile_matcher())
+            })
+            .transpose()?;
+
         let (raw, raw_stream) = RawDirectoryWatcher::new(watch_path, interval, debounce)?;
 
         let filtered_stream = raw_stream.filter(move |relative_path| {
-            future::ready(match &pattern {
-                Some(pat) => {
-                    let path_str = relative_path.as_str();
-                    glob_match(pat, path_str)
-                }
+            future::ready(match &matcher {
+                Some(m) => m.is_match(relative_path.as_str()),
                 None => true,
             })
         });
@@ -176,5 +185,85 @@ mod tests {
         let quiet =
             tokio::time::timeout(std::time::Duration::from_millis(100), stream.next()).await;
         assert!(quiet.is_err(), "Should not have received log file event");
+    }
+
+    #[tokio::test]
+    async fn test_directory_watcher_case_insensitive_and_literal_separator() {
+        let temp = Builder::new().prefix("case_sep").tempdir().unwrap();
+
+        let interval = std::time::Duration::from_millis(5);
+        let debounce = std::time::Duration::from_millis(10);
+
+        let (_watcher, mut stream) = DirectoryWatcher::new(
+            temp.path().to_path_buf(),
+            interval,
+            debounce,
+            Some("*.{txt,log}".to_string()),
+        )
+        .unwrap();
+
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+
+        // Uppercase extension at root should match case-insensitively
+        fs::write(temp.path().join("REPORT.TXT"), b"upper").unwrap();
+
+        // Nested file should NOT match `*.{txt,log}` because literal_separator(true) is enabled
+        let sub_dir = temp.path().join("nested");
+        fs::create_dir(&sub_dir).unwrap();
+        fs::write(sub_dir.join("deep.txt"), b"nested").unwrap();
+
+        let next_event =
+            tokio::time::timeout(std::time::Duration::from_millis(500), stream.next()).await;
+        assert!(next_event.is_ok(), "Timeout waiting for event");
+        let path = next_event.unwrap().expect("Stream terminated early");
+        assert_eq!(path, Utf8PathBuf::from("REPORT.TXT"));
+
+        // Nested file should not be yielded
+        let quiet =
+            tokio::time::timeout(std::time::Duration::from_millis(100), stream.next()).await;
+        assert!(
+            quiet.is_err(),
+            "Should not have matched nested file without **"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_directory_watcher_recursive_glob_case_insensitive() {
+        let temp = Builder::new().prefix("recursive_case").tempdir().unwrap();
+
+        let interval = std::time::Duration::from_millis(5);
+        let debounce = std::time::Duration::from_millis(10);
+
+        let (_watcher, mut stream) = DirectoryWatcher::new(
+            temp.path().to_path_buf(),
+            interval,
+            debounce,
+            Some("**/*.mp4".to_string()),
+        )
+        .unwrap();
+
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+
+        let sub_dir = temp.path().join("Movies");
+        fs::create_dir(&sub_dir).unwrap();
+        fs::write(sub_dir.join("Clip.MP4"), b"video").unwrap();
+
+        let next_event =
+            tokio::time::timeout(std::time::Duration::from_millis(500), stream.next()).await;
+        assert!(next_event.is_ok(), "Timeout waiting for event");
+        let path = next_event.unwrap().expect("Stream terminated early");
+        assert_eq!(path, Utf8PathBuf::from("Movies/Clip.MP4"));
+    }
+
+    #[test]
+    fn test_directory_watcher_invalid_pattern() {
+        let temp = Builder::new().prefix("invalid_pat").tempdir().unwrap();
+        let res = DirectoryWatcher::new(
+            temp.path().to_path_buf(),
+            std::time::Duration::from_millis(5),
+            std::time::Duration::from_millis(10),
+            Some("[unclosed".to_string()),
+        );
+        assert!(res.is_err(), "Expected error for invalid glob pattern");
     }
 }

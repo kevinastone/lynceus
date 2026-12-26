@@ -24,7 +24,7 @@ pub struct WatcherArgs {
     #[arg(env = "LYNCEUS_PATH")]
     pub path: Utf8PathBuf,
 
-    /// Optional glob pattern relative to the watch path to filter created files (e.g. "**/*.txt")
+    /// Optional case-insensitive glob pattern relative to the watch path to filter created files (e.g. "**/*.txt")
     #[arg(short, long, env = "LYNCEUS_PATTERN")]
     pub pattern: Option<String>,
 
